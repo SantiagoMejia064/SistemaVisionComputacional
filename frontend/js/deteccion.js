@@ -1,5 +1,8 @@
-// Flask sirve la interfaz; también se admite Live Server en localhost.
-const API_BASE = location.port === "5000" ? "" : "http://127.0.0.1:5000";
+// Vercel incorpora el origen público. Flask usa el mismo origen en local.
+const API_CONFIGURADA = document.querySelector('meta[name="api-base-url"]')?.content;
+const LIVE_SERVER = location.protocol === "http:" && location.port !== "5000"
+    && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const API_BASE = API_CONFIGURADA || (LIVE_SERVER ? "http://127.0.0.1:5000" : "");
 const PAUSA_ENTRE_CAPTURAS_MS = 400;
 const videoDeteccion = document.querySelector("#video-camara");
 const cnnDanza = document.querySelector("#cnn-danza");
@@ -9,15 +12,54 @@ const estadoResultados = document.querySelector("#estado-resultados");
 const regiones = { cumbia: "Caribe", currulao: "Pacífica", bambuco: "Andina", joropo: "Orinoquía" };
 let ejecucionDeteccion = null;
 
-async function solicitar(ruta, opciones, ejecucion) {
+function mostrarConexion(estado, mensaje) {
+    estadoResultados.dataset.conexion = estado;
+    estadoResultados.textContent = mensaje;
+}
+
+class ErrorAPI extends Error {
+    constructor(estado, mensaje) {
+        super(mensaje);
+        this.estado = estado;
+    }
+}
+
+async function solicitar(ruta, opciones, ejecucion, tiempoEspera) {
     const controlador = new AbortController();
     ejecucion.controlador = controlador;
-    const limite = setTimeout(() => controlador.abort(), 30000);
+    let agotado = false;
+    const limite = setTimeout(() => {
+        agotado = true;
+        controlador.abort();
+    }, tiempoEspera);
     try {
         const respuesta = await fetch(API_BASE + ruta, { ...opciones, signal: controlador.signal });
-        const resultado = await respuesta.json();
-        if (!respuesta.ok) throw new Error(resultado.error || "Error del servidor");
+        if (respuesta.status === 504) {
+            throw new ErrorAPI("tiempo_agotado", "El servidor tardó demasiado en responder. Vuelve a activar la cámara.");
+        }
+        const resultado = await respuesta.json().catch(error => {
+            if (controlador.signal.aborted) throw error;
+            return null;
+        });
+        if (!resultado || respuesta.status === 502) {
+            throw new ErrorAPI("no_disponible", "El servidor de reconocimiento no está disponible. Vuelve a activar la cámara en unos momentos.");
+        }
+        if (respuesta.status === 429) {
+            throw new ErrorAPI("ocupado", "El servidor está ocupado. Reintentando el análisis…");
+        }
+        if (!respuesta.ok) {
+            const estado = ruta === "/api/predict" ? "error_prediccion" : "error_sesion";
+            throw new ErrorAPI(estado, resultado.error || "El servidor no pudo completar la solicitud.");
+        }
         return resultado;
+    } catch (error) {
+        if (agotado) {
+            throw new ErrorAPI("tiempo_agotado", "El servidor tardó demasiado en responder. Vuelve a activar la cámara.");
+        }
+        if (error instanceof TypeError) {
+            throw new ErrorAPI("no_disponible", "No se pudo conectar con el servidor de reconocimiento. Comprueba la conexión y vuelve a activar la cámara.");
+        }
+        throw error;
     } finally {
         clearTimeout(limite);
         if (ejecucion.controlador === controlador) ejecucion.controlador = null;
@@ -28,10 +70,15 @@ async function iniciarDeteccion() {
     detenerDeteccion();
     const ejecucion = { sesion: null, controlador: null, temporizador: null };
     ejecucionDeteccion = ejecucion;
+    mostrarConexion("pendiente", "Conectando con el servidor…");
     try {
-        const resultado = await solicitar("/api/reset", { method: "POST" }, ejecucion);
+        const resultado = await solicitar("/api/reset", { method: "POST" }, ejecucion, 75000);
         if (ejecucionDeteccion !== ejecucion) return;
+        if (typeof resultado.sesion !== "string" || !resultado.sesion) {
+            throw new ErrorAPI("error_sesion", "El servidor no devolvió una sesión válida.");
+        }
         ejecucion.sesion = resultado.sesion;
+        mostrarConexion("disponible", "Servidor disponible");
         cambiarCamara("analisis");
         await enviarFrame(ejecucion);
     } catch (error) {
@@ -41,14 +88,9 @@ async function iniciarDeteccion() {
 
 function informarError(error, ejecucion) {
     if (ejecucionDeteccion !== ejecucion) return;
-    const mensaje = error.name === "AbortError"
-        ? "El servidor tardó demasiado; reinicia la cámara."
-        : error.message === "Failed to fetch"
-            ? "Backend no disponible. Inicia el servidor y vuelve a activar la cámara."
-            : error.message;
     apagarCamara();
-    estadoResultados.textContent = mensaje;
-    mostrarErrorDispositivo(mensaje);
+    mostrarConexion(error.estado || "error_prediccion", error.message);
+    mostrarErrorDispositivo(error.message);
 }
 
 async function enviarFrame(ejecucion) {
@@ -68,14 +110,24 @@ async function enviarFrame(ejecucion) {
             const datos = new FormData();
             datos.append("frame", blob, "frame.jpg");
             datos.append("sesion", ejecucion.sesion);
-            const resultado = await solicitar("/api/predict", { method: "POST", body: datos }, ejecucion);
+            mostrarConexion("pendiente", "Analizando fotograma…");
+            const resultado = await solicitar("/api/predict", { method: "POST", body: datos }, ejecucion, 30000);
             if (ejecucionDeteccion !== ejecucion) return;
+            if (typeof resultado.estado !== "string" || typeof resultado.confirmada !== "boolean") {
+                throw new ErrorAPI("error_prediccion", "El servidor devolvió una predicción inválida.");
+            }
+            estadoResultados.dataset.conexion = "disponible";
             mostrarResultado(resultado);
         }
         if (ejecucionDeteccion === ejecucion) {
             ejecucion.temporizador = setTimeout(() => enviarFrame(ejecucion), PAUSA_ENTRE_CAPTURAS_MS);
         }
     } catch (error) {
+        if (error.estado === "ocupado" && ejecucionDeteccion === ejecucion) {
+            mostrarConexion(error.estado, error.message);
+            ejecucion.temporizador = setTimeout(() => enviarFrame(ejecucion), 1000);
+            return;
+        }
         informarError(error, ejecucion);
     }
 }
@@ -144,6 +196,9 @@ function detenerDeteccion() {
     if (anterior) {
         clearTimeout(anterior.temporizador);
         anterior.controlador?.abort();
+        if (["pendiente", "ocupado"].includes(estadoResultados.dataset.conexion)) {
+            mostrarConexion("inactiva", "Análisis detenido");
+        }
     }
 }
 
@@ -155,5 +210,4 @@ function reiniciarResultados() {
     document.querySelector("#yolo-persona").textContent = "Pendiente";
     document.querySelector("#yolo-puntos").textContent = "—";
     actualizarEsqueleto([]);
-    estadoResultados.textContent = "Conectando con el servidor…";
 }

@@ -7,6 +7,10 @@ env/
 .pytest_cache/
 *.tmp
 *.log
+.env
+.env.*
+!.env.example
+/frontend/dist/
 
 # Pesos de modelos entrenados
 /models/**

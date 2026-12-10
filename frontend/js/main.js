@@ -196,7 +196,7 @@ async function encenderCamara() {
 
     if (!media?.getUserMedia) {
         mostrarErrorDispositivo(
-            "Abre el sitio en localhost desde un navegador compatible para usar la cámara."
+            "Abre el sitio por HTTPS o desde localhost en un navegador compatible para usar la cámara."
         );
         return;
     }

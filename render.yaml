@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: colombia-en-movimiento-api
+    runtime: python
+    plan: free
+    branch: despliegue
+    autoDeployTrigger: "off"
+    buildCommand: >-
+      python backend/preparar_modelos.py &&
+      python -m pip install -r requirements-render.txt && python -m pip check
+    startCommand: >-
+      gunicorn --bind 0.0.0.0:$PORT --workers 1 --worker-class gthread
+      --threads 4 --timeout 120 backend.yolo.api:app
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: CNN_MODEL_URL
+        sync: false
+      - key: MLP_MODEL_URL
+        sync: false
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: YOLO_AUTOINSTALL
+        value: "false"

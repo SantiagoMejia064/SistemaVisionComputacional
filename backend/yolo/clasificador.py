@@ -1,9 +1,11 @@
 """Pipeline compartido por HTTP y la herramienta de cámara."""
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
+from PIL.Image import open as abrir_imagen
 import torch
 from torch import nn
 from ultralytics import YOLO
@@ -26,8 +28,12 @@ class PoseClassifier(nn.Module):
     def __init__(self):
         super().__init__()
         self.network = nn.Sequential(
-            nn.Linear(34, 64), nn.ReLU(), nn.Linear(64, 32), nn.ReLU(),
-            nn.Dropout(0.20), nn.Linear(32, 4),
+            nn.Linear(34, 64),
+            nn.ReLU(),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(0.20),
+            nn.Linear(32, 4),
         )
 
     def forward(self, x):
@@ -102,11 +108,28 @@ def analizar_imagen(frame):
         return salida
 
 
+class ImagenInvalida(ValueError):
+    """El archivo recibido no se puede usar como fotograma."""
+
+
 def analizar_frame(archivo):
-    datos = np.frombuffer(archivo.read(), dtype=np.uint8)
-    frame = cv2.imdecode(datos, cv2.IMREAD_COLOR) if datos.size else None
+    contenido = archivo.read()
+    try:
+        # Ultralytics modifica Image.open para intentar instalar soporte HEIF.
+        with abrir_imagen(BytesIO(contenido)) as imagen:
+            pixeles = imagen.width * imagen.height
+    except Image.DecompressionBombError as error:
+        raise ImagenInvalida("La imagen supera los 16 megapíxeles") from error
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as error:
+        raise ImagenInvalida("El archivo no contiene una imagen válida") from error
+    if pixeles > 16_000_000:
+        raise ImagenInvalida("La imagen supera los 16 megapíxeles")
+
+    datos = np.frombuffer(contenido, dtype=np.uint8)
+    try:
+        frame = cv2.imdecode(datos, cv2.IMREAD_COLOR)
+    except cv2.error as error:
+        raise ImagenInvalida("El archivo no contiene una imagen válida") from error
     if frame is None:
-        raise ValueError("El archivo no contiene una imagen válida")
-    if frame.shape[0] * frame.shape[1] > 16000000:
-        raise ValueError("La imagen supera los 16 megapíxeles")
+        raise ImagenInvalida("El archivo no contiene una imagen válida")
     return analizar_imagen(frame)

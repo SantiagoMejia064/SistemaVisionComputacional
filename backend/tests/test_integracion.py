@@ -33,6 +33,10 @@ class IntegracionTest(unittest.TestCase):
         self.assertFalse(respuesta.json["confirmada"])
         probabilidad = evaluar_pose(Image.new("RGB", (200, 400)))
         self.assertTrue(0 <= probabilidad <= 1)
+        with torch.inference_mode():
+            logits = clasificador.modelo(torch.zeros((1, 34), device=clasificador.device))
+        self.assertEqual(logits.shape, (1, 4))
+        self.assertTrue(torch.isfinite(logits).all())
 
     def test_imagen_invalida_y_limite(self):
         self.assertEqual(self.enviar(imagen=b"").status_code, 400)
@@ -104,7 +108,34 @@ class IntegracionTest(unittest.TestCase):
             self.assertEqual(respuesta.status_code, 200)
         with self.cliente.get("/js/deteccion.js") as respuesta:
             self.assertEqual(respuesta.status_code, 200)
-        self.assertTrue(self.cliente.get("/api/health").json["ok"])
+        self.assertEqual(self.cliente.get("/api/health").json, {"ok": True, "confirmaciones": 3})
+
+    def test_cors_local_y_rechazo_de_origen_ajeno(self):
+        origen = "http://localhost:5500"
+        preflight = self.cliente.options("/api/predict", headers={
+            "Origin": origen, "Access-Control-Request-Method": "POST",
+        })
+        self.assertEqual(preflight.headers["Access-Control-Allow-Origin"], origen)
+        respuesta = self.cliente.post("/api/reset", headers={"Origin": "https://ajeno.example"})
+        self.assertEqual(respuesta.status_code, 403)
+        self.assertNotIn("Access-Control-Allow-Origin", respuesta.headers)
+
+    def test_rechaza_imagen_grande_antes_de_decodificar(self):
+        imagen = BytesIO()
+        Image.new("RGB", (4001, 4000)).save(imagen, format="PNG")
+        with patch.object(clasificador.cv2, "imdecode") as decodificar:
+            respuesta = self.enviar(imagen=imagen.getvalue())
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn("16 megapíxeles", respuesta.json["error"])
+        decodificar.assert_not_called()
+
+    def test_prediccion_ocupada_no_consume_la_sesion(self):
+        with patch.dict(api.app.config, LIMITAR_PREDICCIONES=True), api.PREDICCION_LOCK:
+            respuesta = self.enviar()
+            self.assertEqual(self.cliente.get("/api/health").status_code, 200)
+        self.assertEqual(respuesta.status_code, 429)
+        self.assertEqual(respuesta.headers["Retry-After"], "1")
+        self.assertEqual(api.SESIONES[self.sesion]["consecutivas"], 0)
 
 
 if __name__ == "__main__":

@@ -252,6 +252,8 @@ Cuando Flask indique que está sirviendo en el puerto 5000, abre el enlace en el
 
 Si usas Live Server, abre el frontend desde localhost y mantén Flask ejecutándose en el puerto 5000.
 
+Para conectar la rama `despliegue` con GitHub, Vercel y Render, consulta la [guía de despliegue](docs/despliegue.md).
+
 ## 15. Pruebas y validación
 
 ~~~powershell
